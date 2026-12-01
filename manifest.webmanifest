@@ -1,0 +1,31 @@
+{
+  "name": "DompetKu — Manajemen Keuangan 50/30/20",
+  "short_name": "DompetKu",
+  "description": "Aplikasi manajemen keuangan pribadi otomatis berbasis aturan 50/30/20 dengan sinkronisasi cloud.",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "portrait-primary",
+  "background_color": "#0B0F1A",
+  "theme_color": "#4F7CFF",
+  "lang": "id",
+  "icons": [
+    {
+      "src": "./assets/icons/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "./assets/icons/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "./assets/icons/favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml"
+    }
+  ]
+}

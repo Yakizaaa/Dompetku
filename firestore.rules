@@ -1,0 +1,262 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Assumed Data Model (DompetKu Personal Finance App)
+    // ===============================================================
+    //
+    // Collection: users
+    // Document ID: {uid} (must match authenticated request.auth.uid)
+    // Fields:
+    //   - displayName: string (optional on partial merge, 1..100 chars)
+    //   - email: string (optional on partial merge, <= 254 chars, empty or valid email)
+    //   - createdAt: timestamp | ISO-8601 string (immutable once set)
+    //   - updatedAt: timestamp | ISO-8601 string
+    //   - theme: string ('dark' | 'light')
+    //   - period: string ('all' | 'YYYY-MM')
+    //   - split: map { needs: int, wants: int, savings: int, preset?: string }
+    //            (needs + wants + savings == 100, each 0..100)
+    //
+    // Subcollection: users/{uid}/transactions
+    // Document ID: {txId}
+    // Fields:
+    //   - type: string (required, 'income' | 'expense')
+    //   - amount: int (required, > 0)
+    //   - pos: string | null (required key; null for income, 'needs' | 'wants' | 'savings' for expense)
+    //   - category: string (required, <= 80 chars)
+    //   - source: string | null (required key; null for expense, string <= 80 chars or null for income)
+    //   - date: string (required, 'YYYY-MM-DD')
+    //   - note: string (required, <= 200 chars)
+    //   - ratios: map | null (required key; split map for income, null for expense)
+    //   - allocation: map | null (required key; {needs, wants, savings} ints summing to amount for income, null for expense)
+    //   - createdAt: timestamp | ISO-8601 string (required, immutable on update)
+    //   - updatedAt: timestamp | ISO-8601 string (required)
+    //
+    // Subcollection: users/{uid}/goals
+    // Document ID: {goalId}
+    // Fields:
+    //   - name: string (required, 1..100 chars)
+    //   - target: int (required, > 0)
+    //   - saved: int (required, >= 0)
+    //   - deadline: string (required, '' or 'YYYY-MM-DD')
+    //   - createdAt: timestamp | ISO-8601 string (required, immutable on update)
+    //   - updatedAt: timestamp | ISO-8601 string (required)
+    //
+    // Subcollection: users/{uid}/deposits
+    // Document ID: {depId}
+    // Fields:
+    //   - targetId: string (required, 1..128 chars, immutable on update)
+    //   - amount: int (required, > 0)
+    //   - date: string (required, 'YYYY-MM-DD')
+    //   - note: string (required, <= 200 chars)
+    //   - createdAt: timestamp | ISO-8601 string (required, immutable on update)
+    //
+    // ===============================================================
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isOwner(uid) {
+      return isAuthenticated() && request.auth.uid == uid;
+    }
+
+    function hasRequiredFields(fields) {
+      return request.resource.data.keys().hasAll(fields);
+    }
+
+    function hasOnlyAllowedFields(fields) {
+      return request.resource.data.keys().hasOnly(fields);
+    }
+
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    function isValidEmail(email) {
+      return email is string &&
+        email.size() <= 254 &&
+        email.matches('^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}$');
+    }
+
+    function isValidDateOnly(dateStr) {
+      return dateStr is string &&
+        dateStr.matches('^\\d{4}-\\d{2}-\\d{2}$');
+    }
+
+    function isTimestampOrIsoString(val) {
+      return val is timestamp ||
+        (val is string &&
+          val.size() >= 19 &&
+          val.size() <= 40 &&
+          val.matches('^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d{1,9})?(Z|[+-]\\d{2}:\\d{2})?$'));
+    }
+
+    function isValidSplitMap(splitMap) {
+      return splitMap is map &&
+        splitMap.keys().hasAll(['needs', 'wants', 'savings']) &&
+        splitMap.keys().hasOnly(['needs', 'wants', 'savings', 'preset']) &&
+        splitMap.needs is int && splitMap.needs >= 0 && splitMap.needs <= 100 &&
+        splitMap.wants is int && splitMap.wants >= 0 && splitMap.wants <= 100 &&
+        splitMap.savings is int && splitMap.savings >= 0 && splitMap.savings <= 100 &&
+        splitMap.needs + splitMap.wants + splitMap.savings == 100 &&
+        (!('preset' in splitMap) ||
+          (splitMap.preset is string &&
+           splitMap.preset.size() >= 1 &&
+           splitMap.preset.size() <= 30));
+    }
+
+    function isValidAllocationMap(allocMap, totalAmount) {
+      return allocMap is map &&
+        allocMap.keys().hasAll(['needs', 'wants', 'savings']) &&
+        allocMap.keys().hasOnly(['needs', 'wants', 'savings']) &&
+        allocMap.needs is int && allocMap.needs >= 0 && allocMap.needs <= totalAmount &&
+        allocMap.wants is int && allocMap.wants >= 0 && allocMap.wants <= totalAmount &&
+        allocMap.savings is int && allocMap.savings >= 0 && allocMap.savings <= totalAmount &&
+        allocMap.needs + allocMap.wants + allocMap.savings == totalAmount;
+    }
+
+    // ===============================================================
+    // Domain Validators (Used in BOTH create and update)
+    // ===============================================================
+
+    function isValidUserProfile(data) {
+      return hasOnlyAllowedFields([
+          'displayName',
+          'email',
+          'createdAt',
+          'updatedAt',
+          'theme',
+          'split',
+          'period'
+        ]) &&
+        data.keys().size() > 0 &&
+        (!('displayName' in data) ||
+          (data.displayName is string &&
+           data.displayName.size() >= 1 &&
+           data.displayName.size() <= 100)) &&
+        (!('email' in data) ||
+          (data.email is string &&
+           (data.email == '' || isValidEmail(data.email)))) &&
+        (!('createdAt' in data) || isTimestampOrIsoString(data.createdAt)) &&
+        (!('updatedAt' in data) || isTimestampOrIsoString(data.updatedAt)) &&
+        (!('theme' in data) || data.theme in ['dark', 'light']) &&
+        (!('period' in data) ||
+          (data.period is string &&
+           (data.period == 'all' || data.period.matches('^\\d{4}-\\d{2}$')))) &&
+        (!('split' in data) || isValidSplitMap(data.split));
+    }
+
+    function isValidTransaction(data) {
+      let required = [
+        'type',
+        'amount',
+        'pos',
+        'category',
+        'source',
+        'date',
+        'note',
+        'ratios',
+        'allocation',
+        'createdAt',
+        'updatedAt'
+      ];
+      return hasOnlyAllowedFields(required) &&
+        hasRequiredFields(required) &&
+        data.type in ['income', 'expense'] &&
+        data.amount is int && data.amount > 0 &&
+        (data.pos == null || data.pos in ['needs', 'wants', 'savings']) &&
+        data.category is string && data.category.size() <= 80 &&
+        (data.source == null || (data.source is string && data.source.size() <= 80)) &&
+        isValidDateOnly(data.date) &&
+        data.note is string && data.note.size() <= 200 &&
+        isTimestampOrIsoString(data.createdAt) &&
+        isTimestampOrIsoString(data.updatedAt) &&
+        (
+          (data.type == 'income' &&
+           data.pos == null &&
+           (data.ratios == null || isValidSplitMap(data.ratios)) &&
+           (data.allocation == null || isValidAllocationMap(data.allocation, data.amount))) ||
+          (data.type == 'expense' &&
+           data.pos in ['needs', 'wants', 'savings'] &&
+           data.source == null &&
+           data.ratios == null &&
+           data.allocation == null)
+        );
+    }
+
+    function isValidGoal(data) {
+      let required = ['name', 'target', 'saved', 'deadline', 'createdAt', 'updatedAt'];
+      return hasOnlyAllowedFields(required) &&
+        hasRequiredFields(required) &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 100 &&
+        data.target is int && data.target > 0 &&
+        data.saved is int && data.saved >= 0 &&
+        data.deadline is string && (data.deadline == '' || isValidDateOnly(data.deadline)) &&
+        isTimestampOrIsoString(data.createdAt) &&
+        isTimestampOrIsoString(data.updatedAt);
+    }
+
+    function isValidDeposit(data) {
+      let required = ['targetId', 'amount', 'date', 'note', 'createdAt'];
+      return hasOnlyAllowedFields(required) &&
+        hasRequiredFields(required) &&
+        data.targetId is string && data.targetId.size() >= 1 && data.targetId.size() <= 128 &&
+        data.amount is int && data.amount > 0 &&
+        isValidDateOnly(data.date) &&
+        data.note is string && data.note.size() <= 200 &&
+        isTimestampOrIsoString(data.createdAt);
+    }
+
+    // ===============================================================
+    // Collection Rules
+    // ===============================================================
+
+    match /users/{uid} {
+      allow read: if isOwner(uid);
+      allow create: if isOwner(uid) && isValidUserProfile(request.resource.data);
+      allow update: if isOwner(uid) &&
+        isValidUserProfile(request.resource.data) &&
+        (!('createdAt' in resource.data) || areImmutableFieldsUnchanged(['createdAt']));
+      allow delete: if isOwner(uid);
+
+      match /transactions/{txId} {
+        allow read: if isOwner(uid);
+        allow create: if isOwner(uid) && isValidTransaction(request.resource.data);
+        allow update: if isOwner(uid) &&
+          isValidTransaction(request.resource.data) &&
+          areImmutableFieldsUnchanged(['createdAt']);
+        allow delete: if isOwner(uid);
+      }
+
+      match /goals/{goalId} {
+        allow read: if isOwner(uid);
+        allow create: if isOwner(uid) && isValidGoal(request.resource.data);
+        allow update: if isOwner(uid) &&
+          isValidGoal(request.resource.data) &&
+          areImmutableFieldsUnchanged(['createdAt']);
+        allow delete: if isOwner(uid);
+      }
+
+      match /deposits/{depId} {
+        allow read: if isOwner(uid);
+        allow create: if isOwner(uid) && isValidDeposit(request.resource.data);
+        allow update: if isOwner(uid) &&
+          isValidDeposit(request.resource.data) &&
+          areImmutableFieldsUnchanged(['createdAt', 'targetId']);
+        allow delete: if isOwner(uid);
+      }
+    }
+
+    // Default deny for all other paths and collections
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
